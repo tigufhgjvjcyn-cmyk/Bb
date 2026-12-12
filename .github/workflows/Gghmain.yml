@@ -1,0 +1,83 @@
+name: macOS Tahoe 26 CI Diagnostics
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  macos-ci:
+    # GitHub-hosted macOS runner for normal CI/build/test work.
+    runs-on: macos-26
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Collect macOS runner diagnostics
+        id: diagnostics
+        shell: bash
+        run: |
+          set -u
+          mkdir -p "$RUNNER_TEMP/macos-report"
+          REPORT="$RUNNER_TEMP/macos-report/runner-diagnostics.txt"
+          {
+            echo "macOS Tahoe 26 CI diagnostics"
+            echo "=============================="
+            echo
+            echo "Date (UTC): $(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+            echo "Runner OS: ${RUNNER_OS:-unknown}"
+            echo "Runner architecture: ${RUNNER_ARCH:-unknown}"
+            echo
+            echo "--- macOS version ---"
+            sw_vers 2>&1 || true
+            echo
+            echo "--- Kernel and architecture ---"
+            uname -a 2>&1 || true
+            echo
+            echo "--- CPU ---"
+            sysctl -n hw.ncpu 2>&1 || true
+            echo
+            echo "--- Memory ---"
+            sysctl -n hw.memsize 2>&1 | awk '{if ($1 ~ /^[0-9]+$/) printf "%.1f GB\n", $1/1024/1024/1024; else print $0}'
+            echo
+            echo "--- Developer tools ---"
+            xcode-select -p 2>&1 || true
+            xcodebuild -version 2>&1 || true
+            swift --version 2>&1 || true
+            clang --version 2>&1 | head -n 3 || true
+            echo
+            echo "--- Homebrew ---"
+            brew --version 2>&1 | head -n 2 || true
+            echo
+            echo "--- Available disk space ---"
+            df -h "$GITHUB_WORKSPACE" 2>&1 || true
+            echo
+            echo "--- Repository root ---"
+            ls -la "$GITHUB_WORKSPACE" 2>&1 || true
+          } | tee "$REPORT"
+          echo "report=$REPORT" >> "$GITHUB_OUTPUT"
+
+      - name: Validate runner capabilities
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "Checking required CI tools..."
+          command -v git >/dev/null
+          command -v bash >/dev/null
+          command -v xcode-select >/dev/null
+          echo "Required tools are available."
+          echo "This workflow validates the hosted macOS runner; it does not start a remote desktop or persistent session."
+
+      - name: Upload diagnostics report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-tahoe-diagnostics-${{ github.run_id }}
+          path: ${{ runner.temp }}/macos-report/runner-diagnostics.txt
+          if-no-files-found: warn
+          retention-days: 3
