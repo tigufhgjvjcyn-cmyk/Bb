@@ -1,0 +1,213 @@
+name: macOS Tahoe 26 Remote Session (Tailscale + VNC)
+
+on:
+  workflow_dispatch:
+    inputs:
+      session_hours:
+        description: 'Session length (hours)'
+        required: true
+        type: choice
+        default: '2'
+        options: ['1', '2', '3', '4', '5', '6']
+
+permissions:
+  contents: read
+
+jobs:
+  macos-tahoe:
+    # GitHub-hosted Apple Silicon macOS 26 runner (real macOS host image)
+    runs-on: macos-26
+    timeout-minutes: 360
+
+    steps:
+      - name: Validate required secret
+        shell: bash
+        env:
+          TS_AUTHKEY: ${{ secrets.TAILSCALE_AUTH_KEY }}
+        run: |
+          if [[ -z "$TS_AUTHKEY" ]]; then
+            echo "Missing repository secret TAILSCALE_AUTH_KEY."
+            echo "Add it under Settings > Secrets and variables > Actions."
+            exit 1
+          fi
+
+      - name: Prepare session credentials
+        id: creds
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Legacy VNC authentication accepts an 8-character password.
+          VNC_PASSWORD="$(openssl rand -hex 4)"
+          MAC_USER="$(id -un)"
+          echo "vnc_password=$VNC_PASSWORD" >> "$GITHUB_OUTPUT"
+          echo "mac_user=$MAC_USER" >> "$GITHUB_OUTPUT"
+          echo "MAC_USER=$MAC_USER" >> "$GITHUB_ENV"
+          echo "VNC_PASSWORD=$VNC_PASSWORD" >> "$GITHUB_ENV"
+          echo "::add-mask::$VNC_PASSWORD"
+
+      - name: Show macOS and runner details
+        shell: bash
+        run: |
+          echo "=== macOS runner details ==="
+          sw_vers
+          uname -m
+          sysctl -n hw.ncpu
+          sysctl -n hw.memsize | awk '{printf "RAM: %.1f GB\\n", $1/1024/1024/1024}'
+          echo "============================"
+
+      - name: Enable and verify macOS Screen Sharing (VNC)
+        id: vnc
+        shell: bash
+        env:
+          VNC_PASSWORD: ${{ steps.creds.outputs.vnc_password }}
+          MAC_USER: ${{ steps.creds.outputs.mac_user }}
+        run: |
+          set -Eeuo pipefail
+          KICKSTART="/System/Library/CoreServices/RemoteManagement/ARDAgent.app/Contents/Resources/kickstart"
+          PLIST="/System/Library/LaunchDaemons/com.apple.screensharing.plist"
+
+          if [[ ! -x "$KICKSTART" ]]; then
+            echo "ERROR: Apple Remote Desktop kickstart utility is missing on this runner."
+            exit 1
+          fi
+          if [[ ! -f "$PLIST" ]]; then
+            echo "ERROR: macOS Screen Sharing launch daemon is unavailable."
+            exit 1
+          fi
+
+          echo "Configuring legacy VNC authentication..."
+          sudo "$KICKSTART" -activate \
+            -configure -access -on \
+            -users "$MAC_USER" -privs -all \
+            -clientopts -setvnclegacy -vnclegacy yes \
+            -setvncpw "$VNC_PASSWORD" \
+            -restart -agent
+
+          # Explicitly enable and start the native Screen Sharing launch daemon.
+          sudo launchctl enable system/com.apple.screensharing || true
+          sudo launchctl kickstart -k system/com.apple.screensharing || true
+
+          echo "Waiting for the VNC listener on TCP/5900..."
+          LISTENING=0
+          for attempt in $(seq 1 45); do
+            if nc -z -w 2 127.0.0.1 5900 >/dev/null 2>&1; then
+              LISTENING=1
+              break
+            fi
+            # Re-issue kickstart periodically in case launchd has not loaded it yet.
+            if (( attempt % 10 == 0 )); then
+              sudo launchctl kickstart -k system/com.apple.screensharing || true
+            fi
+            sleep 2
+          done
+
+          if [[ "$LISTENING" != "1" ]]; then
+            echo "ERROR: VNC is not listening on 127.0.0.1:5900 after 90 seconds."
+            echo "--- launchd service status ---"
+            sudo launchctl print system/com.apple.screensharing 2>&1 || true
+            echo "--- Remote Management status ---"
+            sudo "$KICKSTART" -status 2>&1 || true
+            echo "--- TCP listeners ---"
+            sudo lsof -nP -iTCP:5900 -sTCP:LISTEN 2>&1 || true
+            exit 1
+          fi
+
+          echo "VNC_LISTENER_READY=true" >> "$GITHUB_ENV"
+          echo "SUCCESS: macOS Screen Sharing is listening on TCP/5900."
+
+      - name: Install and connect Tailscale (CLI daemon)
+        shell: bash
+        env:
+          TS_AUTHKEY: ${{ secrets.TAILSCALE_AUTH_KEY }}
+        run: |
+          set -euo pipefail
+          echo "Installing the headless Tailscale CLI package..."
+          brew install tailscale
+          echo "Starting the Tailscale background service..."
+          sudo brew services start tailscale
+          TSC="$(brew --prefix)/bin/tailscale"
+          if [[ ! -x "$TSC" ]]; then
+            TSC="$(command -v tailscale || true)"
+          fi
+          if [[ -z "$TSC" || ! -x "$TSC" ]]; then
+            echo "ERROR: Tailscale CLI not found after Homebrew install."
+            exit 1
+          fi
+          echo "Checking that the Tailscale daemon is ready..."
+          for attempt in {1..30}; do
+            if sudo "$TSC" status >/dev/null 2>&1; then
+              break
+            fi
+            sleep 2
+          done
+          echo "Authenticating this runner with Tailscale..."
+          sudo "$TSC" up --authkey="$TS_AUTHKEY" --hostname="gh-macos26-${GITHUB_RUN_ID}" --accept-dns=false
+          echo "Waiting for Tailscale network interface..."
+          sudo "$TSC" wait --timeout=60s
+          TS_IP="$(sudo "$TSC" ip -4 | head -n1 | tr -d '\r')"
+          if [[ -z "$TS_IP" ]]; then
+            echo "ERROR: Tailscale connected but no IPv4 address was returned."
+            sudo "$TSC" status || true
+            exit 1
+          fi
+          echo "TAILSCALE_IP=$TS_IP" >> "$GITHUB_ENV"
+          echo "Tailscale connected. Private IP: $TS_IP"
+          echo "Checking VNC reachability through the Tailscale interface..."
+          if ! nc -z -w 5 "$TS_IP" 5900; then
+            echo "ERROR: VNC works locally only if the listener is up, but TCP/5900 is not reachable on the Tailscale IP."
+            echo "--- interface addresses ---"
+            ifconfig | grep -A4 -B2 -E 'utun|inet 100\.' || true
+            echo "--- VNC listener ---"
+            sudo lsof -nP -iTCP:5900 -sTCP:LISTEN || true
+            exit 1
+          fi
+          echo "SUCCESS: VNC is reachable at ${TS_IP}:5900 over Tailscale."
+
+      - name: Save connection details as private workflow artifact
+        shell: bash
+        env:
+          VNC_PASSWORD: ${{ steps.creds.outputs.vnc_password }}
+          MAC_USER: ${{ steps.creds.outputs.mac_user }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/connection-info"
+          cat > "$RUNNER_TEMP/connection-info/CONNECT.txt" <<EOF
+          macOS Tahoe 26 remote session
+          =============================
+          OS: $(sw_vers -productVersion)
+          Architecture: $(uname -m)
+          Tailscale IP: ${TAILSCALE_IP}
+          VNC host: ${TAILSCALE_IP}:5900
+          VNC password: ${VNC_PASSWORD}
+          macOS runner user: ${MAC_USER}
+
+          Connect only while this GitHub Actions job is running.
+          Use a VNC client and connect to ${TAILSCALE_IP}:5900.
+          EOF
+          chmod 600 "$RUNNER_TEMP/connection-info/CONNECT.txt"
+
+      - name: Upload private connection details
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-tahoe-connection-${{ github.run_id }}
+          path: ${{ runner.temp }}/connection-info/CONNECT.txt
+          retention-days: 1
+
+      - name: Keep session alive
+        shell: bash
+        env:
+          SESSION_HOURS: ${{ inputs.session_hours }}
+        run: |
+          set -euo pipefail
+          HOURS="${SESSION_HOURS:-2}"
+          case "$HOURS" in 1|2|3|4|5|6) ;; *) echo "Invalid duration"; exit 1;; esac
+          SECONDS_TOTAL=$((HOURS * 3600))
+          echo "macOS Tahoe session is ready. Duration: ${HOURS} hour(s)."
+          echo "VNC endpoint is available only over the private Tailscale network."
+          while (( SECONDS_TOTAL > 0 )); do
+            printf '[%02d:%02d:%02d] Session active | Tailscale IP: %s\n' \
+              $((SECONDS_TOTAL/3600)) $(((SECONDS_TOTAL%3600)/60)) $((SECONDS_TOTAL%60)) "${TAILSCALE_IP:-check Tailscale}"
+            sleep 300
+            SECONDS_TOTAL=$((SECONDS_TOTAL - 300))
+          done
+          echo "Session duration completed."
